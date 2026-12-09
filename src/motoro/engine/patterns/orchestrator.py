@@ -8,7 +8,7 @@ import json
 import logging
 import time
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from pydantic import BaseModel
@@ -25,6 +25,9 @@ from motoro.models.pattern import PatternCategory
 from motoro.models.run import RunStatus, StepPhase
 from motoro.observability.metrics import record_hook_duration
 from motoro.schemas.llm import ActOutput, PlanOutput, ReasonOutput, SenseOutput
+
+if TYPE_CHECKING:
+    from motoro.schemas.reason_act_memory import ReasonActMemoryConfig
 
 log = structlog.get_logger()
 logger = logging.getLogger(__name__)
@@ -207,6 +210,7 @@ class PatternOrchestrator:
         resume_context: RunContext | None = None,
         resume_phase: str | None = None,
         run_metadata: dict[str, Any] | None = None,
+        reason_act_memory: ReasonActMemoryConfig | None = None,
     ) -> AgentRunResult:
         """Execute the agentic loop with hook execution at phase boundaries.
 
@@ -214,6 +218,15 @@ class PatternOrchestrator:
         substitute one for the other.
         """
         rt = self._runtime
+        reason_act = None
+        if reason_act_memory is not None:
+            from motoro.engine.patterns.builtin.reason_act import ReasonActPlugin
+
+            reason_act = next((plugin for plugin in self._plugins if isinstance(plugin, ReasonActPlugin)), None)
+            if reason_act is None:
+                raise ValueError("Per-run memory requires the reason_act execution pattern")
+            if not reason_act.include_scratchpad:
+                raise ValueError("Per-run memory requires reason_act include_scratchpad=True")
 
         # --- Context setup (mirrors runtime logic) -------------------------
         if resume_context is not None:
@@ -245,6 +258,7 @@ class PatternOrchestrator:
         # Outside the else above: a messenger is a live object no snapshot can
         # carry, so a resumed run needs the one this process was handed.
         context.agent_messenger = rt._agent_messenger
+        context.reason_act_memory = reason_act_memory
 
         # Working memory (returns None if Redis unavailable)
         wm = None
@@ -333,6 +347,7 @@ class PatternOrchestrator:
             )
 
         final_output = ""
+        memory_contribution: str | None = None
         error_msg: str | None = None
         context_snapshot: dict[str, Any] | None = None
         status = RunStatus.COMPLETED
@@ -418,6 +433,11 @@ class PatternOrchestrator:
                         pre_hook, post_hook = _PHASE_HOOK_MAP.get(phase_name, (None, None))
                         if pre_hook is not None:
                             action = await self._run_hooks(pre_hook, context, None)
+                            if reason_act is not None and pre_hook == HookPoint.PRE_ACT and rt._is_cancelled():
+                                status = RunStatus.CANCELLED
+                                final_output = ""
+                                iteration_break = True
+                                break
                             if action == HookAction.SKIP_PHASE:
                                 continue
                             if action == HookAction.ABORT:
@@ -514,6 +534,10 @@ class PatternOrchestrator:
                     override = context.metadata.get("final_output_override")
                     final_output = str(override) if override is not None else final_output or "Max iterations reached."
 
+            if reason_act is not None and status == RunStatus.COMPLETED and rt._is_cancelled():
+                status = RunStatus.CANCELLED
+                final_output = ""
+
             # --- On-completion hooks ----------------------------------------
             if status == RunStatus.COMPLETED:
                 try:
@@ -525,9 +549,22 @@ class PatternOrchestrator:
                         error=str(comp_exc),
                         agent_id=str(rt._config.agent_id),
                     )
+                if reason_act is not None and reason_act_memory is not None and reason_act_memory.generate_contribution:
+                    if error_msg is None and not rt._is_cancelled():
+                        try:
+                            memory_contribution = await asyncio.wait_for(
+                                reason_act.build_memory_contribution(context, final_output),
+                                timeout=self._hook_timeout,
+                            )
+                        except TimeoutError as exc:
+                            raise RuntimeError("Reason + Act memory contribution timed out") from exc
+                    if rt._is_cancelled():
+                        status = RunStatus.CANCELLED
+                        final_output = ""
         except Exception as e:
-            status = RunStatus.FAILED
-            error_msg = f"{type(e).__name__}: {e}"
+            status = RunStatus.CANCELLED if reason_act is not None and rt._is_cancelled() else RunStatus.FAILED
+            if status == RunStatus.FAILED:
+                error_msg = f"{type(e).__name__}: {e}"
             final_output = ""
             # Counted here as in ``AgentRuntime.run``; without it a failed run
             # on the orchestrator path was absent from the error metric.
@@ -595,6 +632,7 @@ class PatternOrchestrator:
             total_cost=context.total_cost,
             error=error_msg,
             context_snapshot=context_snapshot,
+            memory_contribution=memory_contribution if status == RunStatus.COMPLETED else None,
             # Omitting this left ``run_metadata`` at its default {} on the path
             # production actually runs, so ``run_service`` never saw
             # ``memory_recalled_count`` and recorded no recall telemetry.

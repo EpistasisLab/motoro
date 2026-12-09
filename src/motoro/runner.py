@@ -51,6 +51,7 @@ from sqlalchemy.orm import selectinload
 from motoro.models.agent import Agent
 from motoro.models.run import AgentRun, RunStatus, RunStep
 from motoro.schemas.agent import AgentUpdate, ModelConfig
+from motoro.schemas.reason_act_memory import ReasonActMemoryConfig, ReasonActMemoryPreset, SharedMemoryProvider
 from motoro.schemas.run_config import AgentSnapshotUpdate
 from motoro.services.run_config import effective_agent_config, snapshot_agent_config
 
@@ -678,6 +679,7 @@ async def execute_run(
     publish_event: Any = None,
     principal_id: uuid.UUID | None = None,
     llm_service: Any = None,
+    reason_act_memory: ReasonActMemoryConfig | None = None,
 ) -> AgentRunResult:
     """Execute a run to completion and record the outcome on the run row.
 
@@ -716,6 +718,21 @@ async def execute_run(
     budget. Passing peers without a messenger is a no-op, and a model that cannot
     accept function schemas gets no callable peers at all (the pattern falls back
     to ``single_agent_baseline`` above).
+
+    *reason_act_memory* enables rolling summaries for ``reason_act`` with its
+    scratchpad enabled and a tool-capable model. Unsupported configurations
+    raise ``ValueError`` before execution. The presets ``short_summary`` (256)
+    and ``summary`` (1,024) cap each memory completion's output tokens.
+    The optional async ``shared_context`` callback is called with no arguments
+    before each main turn, after the preceding tool calls have returned.
+    Return ``None`` or empty text for an empty snapshot.
+
+    Set ``generate_contribution=True`` to read ``result.memory_contribution``
+    after completion. It is caller-owned and available on the returned result.
+    An empty contribution is ``None``. Memory call usage is included in the
+    persisted run totals. Memory provider or summarization failures surface
+    as a failed run with ``result.error``. Failed, paused, and cancelled runs
+    have no contribution. Cancellation of the calling task propagates.
     """
     from motoro.engine.patterns.orchestrator import DEFAULT_EXECUTION_PATTERN, PatternOrchestrator
     from motoro.engine.runtime import AgentConfig, AgentRuntime
@@ -767,9 +784,10 @@ async def execute_run(
             agent_messenger=agent_messenger,
         )
 
-        default_pattern = (
-            DEFAULT_EXECUTION_PATTERN if model_supports_tool_calling(model_config) else "single_agent_baseline"
-        )
+        supports_tools = model_supports_tool_calling(model_config)
+        if reason_act_memory is not None and not supports_tools:
+            raise ValueError("Per-run memory requires a model that supports tool calling")
+        default_pattern = DEFAULT_EXECUTION_PATTERN if supports_tools else "single_agent_baseline"
         orchestrator = PatternOrchestrator.from_pattern_config(
             runtime,
             effective.pattern_config.model_dump(mode="json") if effective.pattern_config is not None else None,
@@ -782,6 +800,7 @@ async def execute_run(
             available_tools=available_tools,
             available_agents=available_agents,
             run_metadata=run.run_metadata,
+            reason_act_memory=reason_act_memory,
         )
 
         from motoro.services.output_contract import finalize_output
@@ -790,6 +809,11 @@ async def execute_run(
         run.output = await finalize_output(
             llm=llm, agent=effective, model_config=model_config, result=result, principal_id=run.owner_id
         )
+        if reason_act_memory is not None and result.status == RunStatus.COMPLETED and runtime._is_cancelled():
+            run.status = RunStatus.CANCELLED
+            result.status = run.status.value
+            result.memory_contribution = None
+            run.output = ""
         result.output = run.output  # keep the returned result consistent with the persisted row
         run.error = result.error
         run.token_usage = {
@@ -842,6 +866,9 @@ async def fail_run(run_id: uuid.UUID, *, error: str) -> AgentRun | None:
 
 
 __all__ = [
+    "ReasonActMemoryConfig",
+    "ReasonActMemoryPreset",
+    "SharedMemoryProvider",
     "build_phases",
     "create_agent",
     "create_run",
