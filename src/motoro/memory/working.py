@@ -37,6 +37,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+def working_memory_summary_messages(content: str, *, instructions: str = "") -> list[dict[str, str]]:
+    """Build a text completion prompt for compressing working memory."""
+    prompt = (
+        "Summarize the following working memory entries concisely, "
+        "preserving key facts, decisions, tool results, and outcomes."
+    )
+    if instructions:
+        prompt += "\n" + instructions
+    return [{"role": "system", "content": prompt}, {"role": "user", "content": content}]
+
+
 # Redis-lock parameters (issue #739).  The TTL is the backstop in case
 # the holder crashes before releasing; in normal operation
 # ``_apply_strategy`` releases the lock in its ``finally`` block.
@@ -293,15 +305,5 @@ class WorkingMemoryManager:
         assert self._llm is not None
         assert self._model_config is not None
         content = "\n".join(f"[{e.type}] {e.content}" for e in entries)
-        messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": (
-                    "Summarize the following working memory entries concisely, "
-                    "preserving key facts, decisions, tool results, and outcomes."
-                ),
-            },
-            {"role": "user", "content": content},
-        ]
-        text, _ = await self._llm.complete_text(self._model_config, messages)
+        text, _ = await self._llm.complete_text(self._model_config, working_memory_summary_messages(content))
         return text

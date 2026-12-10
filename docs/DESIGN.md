@@ -164,11 +164,9 @@ the two paths produce an identical schema, column for column and index for
 index, so they cannot silently diverge. To adopt migrations on a database
 created by `init_schema`, `migrations.stamp()` it at head.
 
-Redis is required with a *graceful-degradation* path rather than a hard
-failure: `AgentRuntime._create_working_memory` pings it and logs `"Redis
-unavailable — running without working memory"` if it cannot connect. A run
-still completes, but without per-run working memory — a degraded mode, not
-the intended one.
+The working-memory manager uses Redis. If the connection fails,
+`AgentRuntime._create_working_memory` logs a warning and the run continues.
+ReAct's rolling prompt summary uses the run's in-process message history.
 
 ## Pattern metadata: the plugin class is the source of truth
 
@@ -233,12 +231,75 @@ this process" does not mean "does not exist". The upsert is `DO UPDATE`, not
 automatically on the next `sync_pattern_catalog()`, rather than needing a
 hand-written migration to chase it through data.
 
-## Memory: episodic and semantic, no owner
+## Memory
 
-Working memory (per-run, Redis) has been here from the start. Episodic
+### Per-run ReAct memory
+
+Set `reason_act_memory=ReasonActMemoryConfig(preset=...)` when calling
+`execute_run`. The effective execution pattern must be `reason_act` with
+`include_scratchpad=True` and a model that supports tool calling. Unsupported
+combinations raise `ValueError` before execution. Omitting the option keeps
+the standard scratchpad behavior.
+
+When older completed turns leave `scratchpad_window`, Motoro folds only the
+newly evicted turns into the previous summary. The prompt retains the
+original task and instructions and keeps each recent assistant turn next to
+its tool results. Each memory completion uses the Agent's configured model
+with its own output cap.
+
+| Preset | Output token cap per memory completion |
+|---|---:|
+| `short_summary` | 256 |
+| `summary` | 1,024 |
+
+An optional async `shared_context` callback takes no arguments and returns
+already-bounded text, `None`, or an empty string. Motoro calls it before each
+main ReAct model turn after the preceding tool calls and peer consultations
+have returned. It renders the current snapshot as contextual data.
+
+```python
+from motoro.runner import ReasonActMemoryConfig, execute_run
+
+
+async def shared_context() -> str | None:
+    # Product code resolves visibility for this attempt and Agent.
+    return await read_visible_memory(attempt_id, memory_node_id, agent_id)
+
+
+result = await execute_run(
+    run_id=run_id,
+    reason_act_memory=ReasonActMemoryConfig(
+        preset="short_summary",
+        shared_context=shared_context,
+        generate_contribution=True,
+    ),
+)
+
+if result.status == "completed" and result.memory_contribution is not None:
+    await publish_memory(attempt_id, memory_node_id, result.memory_contribution)
+```
+
+The two storage functions in the example belong to the product. The product
+owns membership, private or shared visibility, ordering, publication, and
+isolation between attempts. Supply only `preset` to enable rolling
+summarization on its own.
+
+`generate_contribution=True` requests a standalone summary of findings,
+decisions, and caveats, including for a one-turn run. The contribution lives
+on the returned `AgentRunResult`. An empty contribution returns `None` on a
+completed run. Shared-context or summarization failures surface in
+`result.error` on a failed run. Failed, paused, and cancelled runs have no
+contribution. Cancellation through `cancel_event` is cooperative, and
+cancelling the calling task propagates `asyncio.CancelledError`. Memory
+completions contribute to the run's persisted token and cost totals and
+respect its configured resource-limit checker.
+
+### Episodic and semantic memory
+
+The Redis-backed working-memory manager handles intra-run entries. Episodic
 (per-agent run summaries) and semantic (global/per-agent knowledge) are backed
 by one `memory_entries` table with a pgvector `embedding` column, behind
-`MemoryService`:
+`MemoryService`.
 
 ```python
 from motoro.services.memory_service import MemoryService
@@ -248,8 +309,8 @@ memory_service = MemoryService(llm_service=LLMService())
 result = await execute_run(run_id=run.id, memory_service=memory_service)
 ```
 
-Both are **opt-in per agent**, off by default:
-`create_agent(..., memory_config={"episodic_memory_enabled": True})`.
+Use `create_agent(..., memory_config={"episodic_memory_enabled": True})` to
+enable automatic recall and episodic storage for an Agent.
 
 **No owner column.** A memory's identity is already `agent_id` (which agent it
 belongs to) and, for episodic entries, `run_id` (which run produced it) — both

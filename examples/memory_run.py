@@ -6,6 +6,9 @@ True}``) and, unlike working memory, is not scoped to one run: it lives in
 Postgres, so a fact stated in one invocation of this script is still there the
 next time you run it — no state carried in this process, no Redis involved.
 
+For per-run ReAct summaries and product-owned shared memory, see
+``docs/DESIGN.md`` under "Per-run ReAct memory".
+
 Note what is *not* here beyond the usual: no session, no core models, no schema —
 see ``run.py``'s docstring for that half of the story. The one addition is
 ``MemoryService``, constructed once and passed to every ``execute_run`` call so

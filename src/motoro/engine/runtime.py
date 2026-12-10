@@ -50,6 +50,7 @@ class AgentRunResult:
     error: str | None = None
     context_snapshot: dict[str, Any] | None = None
     run_metadata: dict[str, Any] = field(default_factory=dict)
+    memory_contribution: str | None = None
 
 
 @dataclass
