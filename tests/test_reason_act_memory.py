@@ -204,38 +204,47 @@ async def test_summary_failure_is_observable(
     assert len(model.main_prompts) == (2 if tool_turns else 1)
 
 
-async def test_genuinely_empty_contribution_is_successful(run_row: AgentRun, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("text", ["NO_MEMORY", "", " \n "])
+async def test_genuinely_empty_contribution_is_successful(
+    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, text: str
+) -> None:
     model = MemoryLLM()
-    monkeypatch.setattr(model, "complete_text", AsyncMock(return_value=("NO_MEMORY", call_record())))
+    monkeypatch.setattr(model, "complete_text", AsyncMock(return_value=(text, call_record())))
     result = await runner.execute_run(
         run_id=run_row.id,
         llm_service=model,
         reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
     )
     assert result.status == "completed", result.error
+    assert json.loads(result.output)["result"] == "Proceed with caveats."
     assert result.memory_contribution is None
     assert result.total_completion_tokens == 10
 
 
 @pytest.mark.parametrize(
-    "text,tokens,error",
-    [("", 5, "Model returned no summary text"), ("too much", 257, "Model exceeded the 256-token output cap")],
+    "text,tokens,error,tool_turns",
+    [
+        ("", 5, "memory rolling summary failed: Model returned no summary text", 2),
+        ("too much", 257, "memory contribution failed: Model exceeded the 256-token output cap", 0),
+    ],
 )
-async def test_unusable_contributions_fail_and_keep_usage(
-    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, text: str, tokens: int, error: str
+async def test_unusable_summaries_fail_and_keep_usage(
+    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, text: str, tokens: int, error: str, tool_turns: int
 ) -> None:
-    model = MemoryLLM()
+    model = MemoryLLM(tool_turns=tool_turns)
     record = call_record().model_copy(update={"completion_tokens": tokens})
     monkeypatch.setattr(model, "complete_text", AsyncMock(return_value=(text, record)))
     result = await runner.execute_run(
         run_id=run_row.id,
         llm_service=model,
+        available_agents=PEERS,
+        agent_messenger=Peer(),
         reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
     )
     assert result.status == "failed"
     assert error in result.error
     assert result.memory_contribution is None
-    assert result.total_completion_tokens == 5 + tokens
+    assert result.total_completion_tokens == 5 * len(model.main_prompts) + tokens
 
 
 async def test_cancellation_during_contribution_counts_usage_but_discards_it(
