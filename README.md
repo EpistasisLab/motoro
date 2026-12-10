@@ -21,7 +21,7 @@ real bugs that shaped each of those decisions.
 | **Pattern engine** | Plugin patterns that hook the phase boundaries |
 | **LLM bridge** | Structured output across five provider paths |
 | **Output contracts** | A universal envelope, optionally extracted into typed fields |
-| **Memory** | Working, episodic and semantic behind one service |
+| **Memory** | Working, episodic and semantic memory, plus opt-in ReAct summaries and shared context |
 | **MCP** | Client, registry, persisted servers, bundled servers |
 | **Agent Skills** | `SKILL.md` with three-level progressive disclosure |
 | **Security** | Injection fencing, SSRF guard, allowlists, encryption at rest |
@@ -70,7 +70,8 @@ real bugs that shaped each of those decisions.
   guarded by a per-run lock so concurrent writers can't double-summarize
 - **Episodic** — per-run summaries that carry learning across runs
 - **Semantic** — pgvector, embedding-based recall
-- All three behind one `MemoryService`
+- **ReAct** — per-run rolling summaries, product-supplied shared context, and
+  optional contributions for the product to publish
 
 **MCP**
 
@@ -249,6 +250,15 @@ and duration remain product-enforced settings; the helper exposes their pinned
 values without requiring a product
 to reread the shared agent.
 
+### Per-run ReAct memory
+
+Pass `ReasonActMemoryConfig` to `execute_run(reason_act_memory=...)` to keep
+useful information as older turns leave the ReAct scratchpad window.
+`short_summary` caps each memory completion at 256 output tokens and
+`summary` caps it at 1,024. A product can refresh the Agent's shared context
+before each model turn and read an optional contribution after a successful
+run. See the [ReAct memory integration example](docs/DESIGN.md#per-run-react-memory).
+
 ### Same-named MCP tools
 
 Pass the plain catalog from `registry.get_all_tools()` as `available_tools`.
@@ -404,7 +414,7 @@ python examples/provision.py            # prints the agent id; idempotent by nam
 # 3. RUNTIME — per request
 python examples/run.py --agent-id <id> --input "What is 17 * 23?"
 
-# 3b. RUNTIME, with episodic memory
+# 3b. RUNTIME, with Motoro's Postgres-backed episodic memory
 python examples/memory_run.py --input "My favourite programming language is Rust."
 python examples/memory_run.py --input "What did I say my favourite language was?"
 

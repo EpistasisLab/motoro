@@ -19,6 +19,7 @@ from motoro.schemas.agent import ModelConfig
 if TYPE_CHECKING:
     from motoro.engine.ports import AgentMessengerPort
     from motoro.memory.working import WorkingMemoryManager
+    from motoro.schemas.reason_act_memory import ReasonActMemoryConfig
 
 _log = structlog.get_logger()
 _logger = logging.getLogger(__name__)
@@ -135,6 +136,9 @@ class RunContext:
     # Async lock guarding atomic updates to token / cost accumulators
     # (issue #691). Excluded from snapshots — recreated on each run.
     _usage_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+    # Live options supplied for this execution, including the caller's callback.
+    reason_act_memory: ReasonActMemoryConfig | None = field(default=None, repr=False)
 
     async def add_llm_usage(self, prompt_tokens: int, completion_tokens: int, cost: float) -> None:
         """Accumulate token usage from an LLM call.

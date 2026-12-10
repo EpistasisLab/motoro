@@ -1,0 +1,305 @@
+"""Exercise Memory through execute_run and the actual ReAct prompt."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from motoro import runner
+from motoro.engine.ports import AgentReply
+from motoro.engine.runtime import AgentRuntime
+from motoro.models.agent import Agent
+from motoro.models.run import AgentRun, RunStatus
+from motoro.runner import ReasonActMemoryConfig, ReasonActMemoryPreset
+from motoro.schemas.agent import ModelConfig
+from motoro.schemas.llm import LLMCallRecord, LLMToolCall, ToolCompletion
+from tests.stub_llm import StubLLM, call_record
+
+PEERS = [{"agent_id": str(uuid.uuid4()), "name": "Reviewer", "description": "Checks the findings."}]
+TASK = "Find the release caveats."
+INSTRUCTIONS = "Report qualifications and cite evidence."
+
+
+@pytest.fixture
+def run_row(monkeypatch: pytest.MonkeyPatch) -> AgentRun:
+    agent = Agent(
+        id=uuid.uuid4(),
+        name="agent",
+        goal="Review the release",
+        description="",
+        system_prompt=INSTRUCTIONS,
+        model_config_data={
+            "provider": "openai",
+            "model": "gpt-4o",
+            "max_tokens": 2048,
+            "fallback_models": [{"provider": "openai", "model": "gpt-4o-mini", "max_tokens": 4096}],
+        },
+        pattern_config={"execution_pattern": "reason_act", "pattern_params": {"reason_act": {"scratchpad_window": 1}}},
+    )
+    run = AgentRun(id=uuid.uuid4(), agent=agent, input=TASK, status=RunStatus.PENDING, run_metadata={})
+    db = MagicMock()
+    db.execute = AsyncMock(return_value=MagicMock(scalar_one=lambda: run, scalar_one_or_none=lambda: run))
+    db.commit = AsyncMock()
+    db.flush = AsyncMock()
+
+    @asynccontextmanager
+    async def session(_reason: str) -> Any:
+        yield db
+
+    monkeypatch.setattr(runner, "_session", session)
+    monkeypatch.setattr(AgentRuntime, "_create_working_memory", AsyncMock(return_value=None))
+    return run
+
+
+class Peer:
+    snapshot: str | None = None
+    calls: int = 0
+
+    async def send(self, **_request: Any) -> AgentReply:
+        self.calls += 1
+        self.snapshot = f'snapshot {self.calls} "quoted"'
+        return AgentReply(state="completed", parts=[{"kind": "text", "text": f"finding {self.calls}"}])
+
+    async def shared_context(self) -> str | None:
+        return self.snapshot
+
+
+class MemoryLLM(StubLLM):
+    def __init__(self, *, tool_turns: int = 0) -> None:
+        super().__init__()
+        self.tool_turns = tool_turns
+        self.main_prompts: list[list[dict[str, Any]]] = []
+        self.memory_prompts: list[dict[str, Any]] = []
+        self.memory_configs: list[ModelConfig] = []
+
+    async def complete_with_tools(
+        self, *, config: ModelConfig, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> ToolCompletion:
+        assert config.max_tokens == 2048
+        assert config.fallback_models[0].max_tokens == 4096
+        self.main_prompts.append(deepcopy(messages))
+        turn = len(self.main_prompts)
+        calls = []
+        if turn <= self.tool_turns:
+            calls = [
+                LLMToolCall(id=f"peer-{turn}", name=tools[0]["function"]["name"], arguments={"question": str(turn)})
+            ]
+        else:
+            calls = [LLMToolCall(id="done", name="final_answer", arguments={"answer": "Proceed with caveats."})]
+        return ToolCompletion(text=f"turn {turn}", tool_calls=calls, record=call_record())
+
+    async def complete_text(
+        self, config: ModelConfig, messages: list[dict[str, str]], **_kwargs: Any
+    ) -> tuple[str, LLMCallRecord]:
+        self.memory_configs.append(config)
+        self.memory_prompts.append(json.loads(messages[-1]["content"]))
+        return (
+            f"memory {len(self.memory_prompts)}",
+            call_record().model_copy(update={"prompt_tokens": 20, "completion_tokens": 8, "cost_estimate": 0.02}),
+        )
+
+
+@pytest.mark.parametrize("preset,cap", [("short_summary", 256), ("summary", 1024)])
+async def test_memory_windows_refresh_and_account_for_calls(
+    run_row: AgentRun, preset: ReasonActMemoryPreset, cap: int
+) -> None:
+    model = MemoryLLM(tool_turns=3)
+    peer = Peer()
+    result = await runner.execute_run(
+        run_id=run_row.id,
+        llm_service=model,
+        available_agents=PEERS,
+        agent_messenger=peer,
+        reason_act_memory=ReasonActMemoryConfig(
+            preset=preset, shared_context=peer.shared_context, generate_contribution=True
+        ),
+    )
+    assert result.status == "completed", result.error
+    assert peer.calls == 3
+    prefix, *rest = model.main_prompts
+    assert prefix[-1] == {"role": "user", "content": TASK}
+    assert {"role": "system", "content": f"Agent instructions: {INSTRUCTIONS}"} in prefix
+    for turn, prompt in enumerate(rest, 1):
+        assert prompt[: len(prefix)] == prefix
+        memory, assistant, observation = prompt[len(prefix) :]
+        assert memory["role"] == "user"
+        data = json.loads(memory["content"].split("\n", 1)[1])
+        expected = {"shared_memory": f'snapshot {turn} "quoted"'}
+        if turn > 1:
+            expected["rolling_summary"] = f"memory {turn - 1}"
+        assert data == expected
+        assert assistant["role"] == "assistant"
+        assert assistant["tool_calls"][0]["id"] == observation["tool_call_id"] == f"peer-{turn}"
+        assert observation["role"] == "tool"
+        assert f"finding {turn}" in observation["content"]
+
+    first, second, contribution = model.memory_prompts
+    assert first == {"previous_summary": "", "newly_evicted_turns": rest[0][-2:]}
+    assert second == {"previous_summary": "memory 1", "newly_evicted_turns": rest[1][-2:]}
+    assert contribution["rolling_summary"] == "memory 2"
+    assert contribution["remaining_turns"][:2] == rest[2][-2:]
+    assert contribution["final_output"] == "Proceed with caveats."
+    assert result.memory_contribution == "memory 3"
+    assert [(config.model, config.max_tokens) for config in model.memory_configs] == [("gpt-4o", cap)] * 3
+    assert [config.fallback_models[0].max_tokens for config in model.memory_configs] == [cap] * 3
+    assert (result.total_prompt_tokens, result.total_completion_tokens, result.total_cost) == (100, 44, 0.06)
+    assert run_row.token_usage == {"prompt_tokens": 100, "completion_tokens": 44}
+    assert run_row.cost_estimate == 0.06
+
+
+async def test_memory_off_preserves_the_existing_prompt(run_row: AgentRun) -> None:
+    model = MemoryLLM(tool_turns=2)
+    result = await runner.execute_run(
+        run_id=run_row.id, llm_service=model, available_agents=PEERS, agent_messenger=Peer()
+    )
+    assert result.status == "completed", result.error
+    assert result.memory_contribution is None
+    assert not model.memory_prompts
+    prefix, second, third = model.main_prompts
+    assert [message["role"] for message in prefix] == ["system", "system", "system", "user"]
+    for turn, prompt in enumerate((second, third), 1):
+        assert prompt[:-2] == prefix
+        assert [message["role"] for message in prompt[-2:]] == ["assistant", "tool"]
+        assert prompt[-1]["tool_call_id"] == f"peer-{turn}"
+
+
+async def test_short_run_can_contribute(run_row: AgentRun) -> None:
+    model = MemoryLLM()
+    result = await runner.execute_run(
+        run_id=run_row.id,
+        llm_service=model,
+        reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
+    )
+    assert result.status == "completed", result.error
+    assert result.memory_contribution == "memory 1"
+    (contribution,) = model.memory_prompts
+    assert contribution["rolling_summary"] == ""
+    assert contribution["final_output"] == "Proceed with caveats."
+    assert contribution["termination"] == "final_answer"
+
+
+@pytest.mark.parametrize("stage,tool_turns", [("rolling summary", 2), ("contribution", 0)])
+async def test_summary_failure_is_observable(
+    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, stage: str, tool_turns: int
+) -> None:
+    model = MemoryLLM(tool_turns=tool_turns)
+    monkeypatch.setattr(model, "complete_text", AsyncMock(side_effect=RuntimeError("provider unavailable")))
+    result = await runner.execute_run(
+        run_id=run_row.id,
+        llm_service=model,
+        available_agents=PEERS,
+        agent_messenger=Peer(),
+        reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
+    )
+    assert result.status == run_row.status == RunStatus.FAILED
+    assert f"memory {stage} failed: provider unavailable" in result.error
+    assert result.memory_contribution is None
+    assert len(model.main_prompts) == (2 if tool_turns else 1)
+
+
+async def test_genuinely_empty_contribution_is_successful(run_row: AgentRun, monkeypatch: pytest.MonkeyPatch) -> None:
+    model = MemoryLLM()
+    monkeypatch.setattr(model, "complete_text", AsyncMock(return_value=("NO_MEMORY", call_record())))
+    result = await runner.execute_run(
+        run_id=run_row.id,
+        llm_service=model,
+        reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
+    )
+    assert result.status == "completed", result.error
+    assert result.memory_contribution is None
+    assert result.total_completion_tokens == 10
+
+
+@pytest.mark.parametrize(
+    "text,tokens,error",
+    [("", 5, "Model returned no summary text"), ("too much", 257, "Model exceeded the 256-token output cap")],
+)
+async def test_unusable_contributions_fail_and_keep_usage(
+    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, text: str, tokens: int, error: str
+) -> None:
+    model = MemoryLLM()
+    record = call_record().model_copy(update={"completion_tokens": tokens})
+    monkeypatch.setattr(model, "complete_text", AsyncMock(return_value=(text, record)))
+    result = await runner.execute_run(
+        run_id=run_row.id,
+        llm_service=model,
+        reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
+    )
+    assert result.status == "failed"
+    assert error in result.error
+    assert result.memory_contribution is None
+    assert result.total_completion_tokens == 5 + tokens
+
+
+async def test_cancellation_during_contribution_counts_usage_but_discards_it(
+    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    event = asyncio.Event()
+    model = MemoryLLM()
+    complete = model.complete_text
+
+    async def cancel(*args: Any, **kwargs: Any) -> tuple[str, LLMCallRecord]:
+        result = await complete(*args, **kwargs)
+        event.set()
+        return result
+
+    monkeypatch.setattr(model, "complete_text", cancel)
+    result = await runner.execute_run(
+        run_id=run_row.id,
+        llm_service=model,
+        cancel_event=event,
+        reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
+    )
+    assert result.status == run_row.status == RunStatus.CANCELLED
+    assert result.error is None
+    assert result.memory_contribution is None
+    assert result.total_cost == 0.02
+
+
+@pytest.mark.parametrize("limit,expected_calls", [(15, 0), (20, 1)])
+async def test_contribution_respects_the_existing_resource_checker(
+    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, limit: int, expected_calls: int
+) -> None:
+    model = MemoryLLM()
+    seen = []
+
+    async def check(_db: Any, _agent_id: uuid.UUID, *, token_usage: int, tool_calls: int) -> dict[str, bool]:
+        seen.append(token_usage)
+        return {"exceeded": token_usage >= limit, "tokens": token_usage >= limit}
+
+    monkeypatch.setattr("motoro.engine.ports._resource_limit_checker", check)
+    result = await runner.execute_run(
+        run_id=run_row.id,
+        llm_service=model,
+        reason_act_memory=ReasonActMemoryConfig(preset="summary", generate_contribution=True),
+    )
+    assert result.status == "failed"
+    assert "Resource limits exceeded: tokens" in result.error
+    assert result.memory_contribution is None
+    assert len(model.memory_prompts) == expected_calls
+    assert seen == ([15, 43] if expected_calls else [15])
+
+
+@pytest.mark.parametrize(
+    "pattern,error",
+    [
+        ({"execution_pattern": "single_agent_baseline"}, "requires the reason_act execution pattern"),
+        ({"pattern_params": {"reason_act": {"include_scratchpad": False}}}, "requires reason_act include_scratchpad"),
+    ],
+)
+async def test_unsupported_patterns_are_explicit(run_row: AgentRun, pattern: dict[str, Any], error: str) -> None:
+    run_row.agent.pattern_config = {"execution_pattern": "reason_act", **pattern}
+    model = MemoryLLM()
+    with pytest.raises(ValueError, match=error):
+        await runner.execute_run(
+            run_id=run_row.id, llm_service=model, reason_act_memory=ReasonActMemoryConfig(preset="short_summary")
+        )
+    assert not model.main_prompts
+    assert not model.memory_prompts
