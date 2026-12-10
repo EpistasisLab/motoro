@@ -655,11 +655,18 @@ class ReasonActPlugin(PatternPlugin):
                 "Write a standalone contribution for other agents working on the same task. "
                 "Include useful findings, decisions, and caveats established by this run."
             ),
+            allow_empty=True,
         )
         return summary or None
 
     async def _summarize_memory(
-        self, context: RunContext, evidence: dict[str, Any], *, operation: str, instructions: str
+        self,
+        context: RunContext,
+        evidence: dict[str, Any],
+        *,
+        operation: str,
+        instructions: str,
+        allow_empty: bool = False,
     ) -> str:
         runtime = context.metadata["_runtime"]
         memory = context.reason_act_memory
@@ -693,7 +700,7 @@ class ReasonActPlugin(PatternPlugin):
                 raise ValueError(f"Model exceeded the {max_tokens}-token output cap")
             await check_budget()
             text = text.strip()
-            if not text:
+            if not text and not allow_empty:
                 raise ValueError("Model returned no summary text")
         except Exception as exc:
             raise RuntimeError(f"Reason + Act memory {operation} failed: {exc}") from exc
