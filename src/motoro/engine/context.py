@@ -17,9 +17,12 @@ from pydantic import BaseModel
 from motoro.schemas.agent import ModelConfig
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from motoro.engine.ports import AgentMessengerPort
     from motoro.memory.working import WorkingMemoryManager
     from motoro.schemas.reason_act_memory import ReasonActMemoryConfig
+    from motoro.schemas.run_memory import RunMemoryConfig
 
 _log = structlog.get_logger()
 _logger = logging.getLogger(__name__)
@@ -139,6 +142,8 @@ class RunContext:
 
     # Live options supplied for this execution, including the caller's callback.
     reason_act_memory: ReasonActMemoryConfig | None = field(default=None, repr=False)
+    run_memory: RunMemoryConfig | None = field(default=None, repr=False)
+    memory_evidence: Callable[[RunContext], dict[str, Any]] | None = field(default=None, repr=False)
 
     async def add_llm_usage(self, prompt_tokens: int, completion_tokens: int, cost: float) -> None:
         """Accumulate token usage from an LLM call.

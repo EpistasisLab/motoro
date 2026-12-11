@@ -250,14 +250,18 @@ and duration remain product-enforced settings; the helper exposes their pinned
 values without requiring a product
 to reread the shared agent.
 
-### Per-run ReAct memory
+### Per-run memory
 
-Pass `ReasonActMemoryConfig` to `execute_run(reason_act_memory=...)` to keep
-useful information as older turns leave the ReAct scratchpad window.
-`short_summary` caps each memory completion at 256 output tokens and
-`summary` caps it at 1,024. A product can refresh the Agent's shared context
+Pass `RunMemoryConfig` to `execute_run(run_memory=...)` to read shared notes
+and generate a completion note for either Reason + Act or Single-Agent Baseline.
+The separate `reason_act_memory=ReasonActMemoryConfig(...)` option keeps useful
+information as older turns leave the ReAct scratchpad window.
+`short_summary` asks for the key outcome and essential caveats, up to one
+concise paragraph. `summary` makes room for supporting evidence and open work,
+up to four concise paragraphs. Both use the Agent's configured model output limit.
+A product can refresh the Agent's shared context
 before each model turn and read an optional contribution after a successful
-run. See the [ReAct memory integration example](docs/DESIGN.md#per-run-react-memory).
+run. See the [memory integration example](docs/DESIGN.md#per-run-memory).
 
 ### Same-named MCP tools
 

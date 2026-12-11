@@ -1070,7 +1070,8 @@ class LLMService:
                 return "", record
 
             usage = _last_usage.get() or {}
-            text = response.choices[0].message.content or ""
+            choice = response.choices[0]
+            text = choice.message.content or ""
             usage_data = response.usage
             prompt_tok = getattr(usage_data, "prompt_tokens", 0)
             completion_tok = getattr(usage_data, "completion_tokens", 0)
@@ -1086,6 +1087,7 @@ class LLMService:
                 model=model_str,
                 prompt_tokens=prompt_tok,
                 completion_tokens=completion_tok,
+                finish_reason=getattr(choice, "finish_reason", None),
                 latency_ms=latency_ms,
                 cost_estimate=cost_float,
                 pricing_source=source,

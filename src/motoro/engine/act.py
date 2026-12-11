@@ -12,6 +12,7 @@ import structlog
 from motoro.engine.agent_channel import agents_to_openai_format, build_agent_name_map, consult_peer
 from motoro.engine.context import RunContext
 from motoro.engine.phase import PhaseResult
+from motoro.engine.run_memory import SharedMemoryReadError, prepare_memory_prompt
 from motoro.schemas.llm import (
     ActOutput,
     LLMCallRecord,
@@ -145,7 +146,7 @@ class LLMStepExecutor:
             text, record = await asyncio.wait_for(
                 self._llm.complete_text(
                     config=context.model_config,
-                    messages=messages,
+                    messages=await prepare_memory_prompt(context, messages),
                 ),
                 timeout=settings.llm_call_timeout_seconds,
             )
@@ -278,6 +279,8 @@ class ActPhase:
                 # take the latest step's pricing_source (see _accumulate_llm).
                 total_llm = _accumulate_llm(total_llm, outcome.llm_record)
 
+            except SharedMemoryReadError:
+                raise
             except Exception as e:
                 tool_err = _as_tool_execution_error(e)
                 if tool_err is not None:
@@ -347,6 +350,8 @@ class ActPhase:
                 )
                 final_parts.append(text)
                 total_llm = _accumulate_llm(total_llm, record)
+            except SharedMemoryReadError:
+                raise
             except Exception as e:  # never fail the run on the closing turn
                 log.warning(
                     "act.synthesis.failed",
@@ -414,7 +419,9 @@ class ActPhase:
             },
         ]
         text, record = await asyncio.wait_for(
-            self._llm.complete_text(config=context.model_config, messages=messages),
+            self._llm.complete_text(
+                config=context.model_config, messages=await prepare_memory_prompt(context, messages)
+            ),
             timeout=settings.llm_call_timeout_seconds,
         )
         return text, record
@@ -483,10 +490,11 @@ class ActPhase:
             text, plain_record = await self._default_executor.execute_step(step, context)
             return _StepOutcome(text=text, llm_record=plain_record)
 
+        messages = await prepare_memory_prompt(context, self._build_step_messages(step, context, prior_results))
         try:
             completion = await self._llm.complete_with_tools(
                 config=context.model_config,
-                messages=self._build_step_messages(step, context, prior_results),
+                messages=messages,
                 tools=call_schemas,
             )
         except LLMBudgetExceededError:
@@ -648,7 +656,9 @@ class ActPhase:
 
         use_tool, tool_name, tool_args, llm_record = await self._llm.select_tool(
             config=context.model_config,
-            messages=self._build_step_messages(step, context, prior_results, include_tool_catalogue=True),
+            messages=await prepare_memory_prompt(
+                context, self._build_step_messages(step, context, prior_results, include_tool_catalogue=True)
+            ),
             tool_names=tool_names,
         )
         if use_tool and tool_name:
@@ -748,6 +758,8 @@ class ActPhase:
             )
             text, _ = await self._default_executor.execute_step(step, context)
             return text
+        except SharedMemoryReadError:
+            raise
         except Exception as fallback_err:
             log.warning(
                 "act.step.fallback_failed",
