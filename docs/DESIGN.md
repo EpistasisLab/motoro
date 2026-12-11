@@ -233,7 +233,7 @@ hand-written migration to chase it through data.
 
 ## Memory
 
-### Per-run ReAct memory
+### Per-run memory
 
 Set `reason_act_memory=ReasonActMemoryConfig(preset=...)` when calling
 `execute_run`. The effective execution pattern must be `reason_act` with
@@ -245,20 +245,23 @@ When older completed turns leave `scratchpad_window`, Motoro folds only the
 newly evicted turns into the previous summary. The prompt retains the
 original task and instructions and keeps each recent assistant turn next to
 its tool results. Each memory completion uses the Agent's configured model
-with its own output cap.
+and its output limit.
 
-| Preset | Output token cap per memory completion |
-|---|---:|
-| `short_summary` | 256 |
-| `summary` | 1,024 |
+| Preset | Prompt guidance |
+|---|---|
+| `short_summary` | Key outcome and essential caveats, up to one concise paragraph |
+| `summary` | Outcome, supporting evidence, decisions, caveats, and open work, up to four concise paragraphs |
 
-An optional async `shared_context` callback takes no arguments and returns
-already-bounded text, `None`, or an empty string. Motoro calls it before each
-main ReAct model turn after the preceding tool calls and peer consultations
-have returned. It renders the current snapshot as contextual data.
+Both presets ask for the shortest note that preserves the requested detail.
+
+Use `RunMemoryConfig` to read and write shared notes for either Reason + Act
+or Single-Agent Baseline. An optional async `shared_context` callback takes
+no arguments and returns shared text, `None`, or an empty string. Motoro
+loads it while preparing model requests, including requests after tools or
+peer consultations have returned. It presents the snapshot as contextual data.
 
 ```python
-from motoro.runner import ReasonActMemoryConfig, execute_run
+from motoro.runner import RunMemoryConfig, execute_run
 
 
 async def shared_context() -> str | None:
@@ -268,7 +271,7 @@ async def shared_context() -> str | None:
 
 result = await execute_run(
     run_id=run_id,
-    reason_act_memory=ReasonActMemoryConfig(
+    run_memory=RunMemoryConfig(
         preset="short_summary",
         shared_context=shared_context,
         generate_contribution=True,
@@ -281,13 +284,16 @@ if result.status == "completed" and result.memory_contribution is not None:
 
 The two storage functions in the example belong to the product. The product
 owns membership, private or shared visibility, ordering, publication, and
-isolation between attempts. Supply only `preset` to enable rolling
-summarization on its own.
+isolation between attempts. To also enable ReAct rolling summaries, pass
+`reason_act_memory=ReasonActMemoryConfig(preset=...)` separately. Existing
+callers can continue to pass shared read and contribution options through
+`reason_act_memory` when they use that option alone.
 
 `generate_contribution=True` requests a standalone summary of findings,
 decisions, and caveats, including for a one-turn run. The contribution lives
-on the returned `AgentRunResult`. An empty contribution returns `None` on a
-completed run. Shared-context or summarization failures surface in
+on the returned `AgentRunResult`. If the model returns no contribution text,
+the note records the final response or that the run completed without one.
+Shared-context or summarization failures surface in
 `result.error` on a failed run. Failed, paused, and cancelled runs have no
 contribution. Cancellation through `cancel_event` is cooperative, and
 cancelling the calling task propagates `asyncio.CancelledError`. Memory

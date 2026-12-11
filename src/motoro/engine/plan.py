@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from motoro.engine.agent_channel import build_agent_name_map, format_agents_for_prompt
 from motoro.engine.context import RunContext
 from motoro.engine.phase import PhaseResult
+from motoro.engine.run_memory import prepare_memory_prompt
 from motoro.mcp.adapters import format_tools_for_prompt
 from motoro.schemas.llm import PlanOutput, PlanStep, ReasonOutput, SenseOutput
 from motoro.services.llm_service import LLMService
@@ -117,7 +118,9 @@ class PlanPhase:
             raise ValueError("Plan phase requires ReasonOutput in context")
 
         hitl_resolution = context.metadata.get("hitl_resolution")
-        messages = _build_plan_prompt(sense_output, reason_output, hitl_resolution)
+        messages = await prepare_memory_prompt(
+            context, _build_plan_prompt(sense_output, reason_output, hitl_resolution)
+        )
 
         try:
             result, llm_record = await self._llm.complete(

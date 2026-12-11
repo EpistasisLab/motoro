@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from motoro.engine.agent_channel import format_agents_for_prompt
 from motoro.engine.context import RunContext
 from motoro.engine.phase import PhaseResult
+from motoro.engine.run_memory import prepare_memory_prompt
 from motoro.mcp.adapters import format_tools_for_prompt
 from motoro.schemas.llm import ReasonOutput, SenseOutput
 from motoro.services.llm_service import LLMService
@@ -110,7 +111,7 @@ class ReasonPhase:
         if not isinstance(sense_output, SenseOutput):
             raise ValueError("Reason phase requires SenseOutput in context.phase_outputs['sense']")
 
-        messages = _build_reason_prompt(sense_output)
+        messages = await prepare_memory_prompt(context, _build_reason_prompt(sense_output))
 
         try:
             result, llm_record = await self._llm.complete(

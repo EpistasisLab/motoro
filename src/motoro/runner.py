@@ -51,8 +51,9 @@ from sqlalchemy.orm import selectinload
 from motoro.models.agent import Agent
 from motoro.models.run import AgentRun, RunStatus, RunStep
 from motoro.schemas.agent import AgentUpdate, ModelConfig
-from motoro.schemas.reason_act_memory import ReasonActMemoryConfig, ReasonActMemoryPreset, SharedMemoryProvider
+from motoro.schemas.reason_act_memory import ReasonActMemoryConfig, ReasonActMemoryPreset
 from motoro.schemas.run_config import AgentSnapshotUpdate
+from motoro.schemas.run_memory import RunMemoryConfig, RunMemoryPreset, SharedMemoryProvider
 from motoro.services.run_config import effective_agent_config, snapshot_agent_config
 
 if TYPE_CHECKING:
@@ -563,7 +564,8 @@ async def list_run_step_summaries(
     """One page of a run's trace without its full step payloads.
 
     Each item carries step metadata plus the first ``preview_chars`` of its
-    output as JSON text; load a whole step only once someone selects it. Returns
+    output as JSON text and compact activity flags; load a whole step only
+    once someone selects it. Returns
     ``{"items": [...], "next_after": sequence | None}``; pass ``next_after`` back
     as ``after_sequence``. With ``owner_id``, another owner's run reads as empty.
     """
@@ -577,6 +579,12 @@ async def list_run_step_summaries(
             RunStep.phase,
             RunStep.started_at,
             RunStep.completed_at,
+            func.coalesce(func.json_typeof(RunStep.llm_call) == "object", False).label("has_model_call"),
+            func.coalesce(func.json_typeof(RunStep.tool_call) == "object", False).label("has_tool_call"),
+            or_(
+                RunStep.output["error"].as_string().is_not(None),
+                func.coalesce(RunStep.tool_call["success"].as_string() == "false", False),
+            ).label("has_error"),
             func.left(cast(RunStep.output, Text), preview_chars).label("preview"),
         )
         .where(RunStep.run_id == run_id, RunStep.sequence > after_sequence)
@@ -680,6 +688,7 @@ async def execute_run(
     principal_id: uuid.UUID | None = None,
     llm_service: Any = None,
     reason_act_memory: ReasonActMemoryConfig | None = None,
+    run_memory: RunMemoryConfig | None = None,
 ) -> AgentRunResult:
     """Execute a run to completion and record the outcome on the run row.
 
@@ -721,18 +730,25 @@ async def execute_run(
 
     *reason_act_memory* enables rolling summaries for ``reason_act`` with its
     scratchpad enabled and a tool-capable model. Unsupported configurations
-    raise ``ValueError`` before execution. The presets ``short_summary`` (256)
-    and ``summary`` (1,024) cap each memory completion's output tokens.
-    The optional async ``shared_context`` callback is called with no arguments
-    before each main turn, after the preceding tool calls have returned.
+    raise ``ValueError`` before execution. The presets ``short_summary`` and
+    ``summary`` request up to one and four concise paragraphs, respectively,
+    with shorter notes when the evidence supports them. Memory completions
+    use the configured model and its output limit.
+    *run_memory* enables shared reads and completion notes independently of
+    the execution pattern. Its optional async ``shared_context`` callback is
+    called with no arguments before the agent's model requests.
     Return ``None`` or empty text for an empty snapshot.
 
     Set ``generate_contribution=True`` to read ``result.memory_contribution``
     after completion. It is caller-owned and available on the returned result.
-    An empty contribution is ``None``. Memory call usage is included in the
-    persisted run totals. Memory provider or summarization failures surface
-    as a failed run with ``result.error``. Failed, paused, and cancelled runs
-    have no contribution. Cancellation of the calling task propagates.
+    ``result.memory_contribution_metadata`` reports its output tokens and finish
+    reason when available.
+    If the model returns no contribution text, the contribution records the
+    run's final response or that it completed without a response. Memory call
+    usage is included in the persisted run totals. Memory provider or
+    summarization failures surface as a failed run with ``result.error``.
+    Failed, paused, and cancelled runs have no contribution. Cancellation of
+    the calling task propagates.
     """
     from motoro.engine.patterns.orchestrator import DEFAULT_EXECUTION_PATTERN, PatternOrchestrator
     from motoro.engine.runtime import AgentConfig, AgentRuntime
@@ -801,6 +817,7 @@ async def execute_run(
             available_agents=available_agents,
             run_metadata=run.run_metadata,
             reason_act_memory=reason_act_memory,
+            run_memory=run_memory,
         )
 
         from motoro.services.output_contract import finalize_output
@@ -809,10 +826,15 @@ async def execute_run(
         run.output = await finalize_output(
             llm=llm, agent=effective, model_config=model_config, result=result, principal_id=run.owner_id
         )
-        if reason_act_memory is not None and result.status == RunStatus.COMPLETED and runtime._is_cancelled():
+        if (
+            (run_memory is not None or reason_act_memory is not None)
+            and result.status == RunStatus.COMPLETED
+            and runtime._is_cancelled()
+        ):
             run.status = RunStatus.CANCELLED
             result.status = run.status.value
             result.memory_contribution = None
+            result.memory_contribution_metadata = None
             run.output = ""
         result.output = run.output  # keep the returned result consistent with the persisted row
         run.error = result.error
@@ -867,6 +889,8 @@ async def fail_run(run_id: uuid.UUID, *, error: str) -> AgentRun | None:
 
 __all__ = [
     "ReasonActMemoryConfig",
+    "RunMemoryConfig",
+    "RunMemoryPreset",
     "ReasonActMemoryPreset",
     "SharedMemoryProvider",
     "build_phases",

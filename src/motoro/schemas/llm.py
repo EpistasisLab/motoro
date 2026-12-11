@@ -13,6 +13,7 @@ class LLMCallRecord(BaseModel):
     model: str
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    finish_reason: str | None = None
     latency_ms: int = 0
     cost_estimate: float = 0.0
     pricing_source: str = "litellm"
