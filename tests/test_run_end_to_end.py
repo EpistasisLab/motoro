@@ -417,6 +417,10 @@ async def test_list_run_step_summaries_pages_previews_and_respects_owner() -> No
     assert all(len(item["preview"] or "") <= 5 for item in page["items"])
     rest = await list_run_step_summaries(run.id, owner_id=owner, after_sequence=page["next_after"], limit=100)
     assert [item["sequence"] for item in rest["items"]] == [step.sequence for step in steps[1:]]
+    for item, step in zip(page["items"] + rest["items"], steps, strict=True):
+        assert item["has_model_call"] is (step.llm_call is not None)
+        assert item["has_tool_call"] is (step.tool_call is not None)
+        assert item["has_error"] is False
     assert rest["next_after"] is None
     assert (await list_run_step_summaries(run.id, owner_id=uuid.uuid4()))["items"] == []
 

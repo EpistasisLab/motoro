@@ -564,7 +564,8 @@ async def list_run_step_summaries(
     """One page of a run's trace without its full step payloads.
 
     Each item carries step metadata plus the first ``preview_chars`` of its
-    output as JSON text; load a whole step only once someone selects it. Returns
+    output as JSON text and compact activity flags; load a whole step only
+    once someone selects it. Returns
     ``{"items": [...], "next_after": sequence | None}``; pass ``next_after`` back
     as ``after_sequence``. With ``owner_id``, another owner's run reads as empty.
     """
@@ -578,6 +579,12 @@ async def list_run_step_summaries(
             RunStep.phase,
             RunStep.started_at,
             RunStep.completed_at,
+            func.coalesce(func.json_typeof(RunStep.llm_call) == "object", False).label("has_model_call"),
+            func.coalesce(func.json_typeof(RunStep.tool_call) == "object", False).label("has_tool_call"),
+            or_(
+                RunStep.output["error"].as_string().is_not(None),
+                func.coalesce(RunStep.tool_call["success"].as_string() == "false", False),
+            ).label("has_error"),
             func.left(cast(RunStep.output, Text), preview_chars).label("preview"),
         )
         .where(RunStep.run_id == run_id, RunStep.sequence > after_sequence)
