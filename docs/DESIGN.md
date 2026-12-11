@@ -245,15 +245,17 @@ When older completed turns leave `scratchpad_window`, Motoro folds only the
 newly evicted turns into the previous summary. The prompt retains the
 original task and instructions and keeps each recent assistant turn next to
 its tool results. Each memory completion uses the Agent's configured model
-with its own output cap.
+and its output limit.
 
-| Preset | Prompt guidance | Output token cap per memory completion |
-|---|---|---:|
-| `short_summary` | Up to three complete bullets, aiming for 120 words or fewer | 384 |
-| `summary` | Up to six complete bullets, aiming for 500 words or fewer | 1,536 |
+| Preset | Prompt guidance |
+|---|---|
+| `short_summary` | Key outcome and essential caveats, up to one concise paragraph |
+| `summary` | Outcome, supporting evidence, decisions, caveats, and open work, up to four concise paragraphs |
+
+Both presets ask for the shortest note that preserves the requested detail.
 
 An optional async `shared_context` callback takes no arguments and returns
-already-bounded text, `None`, or an empty string. Motoro calls it before each
+shared text, `None`, or an empty string. Motoro calls it before each
 main ReAct model turn after the preceding tool calls and peer consultations
 have returned. It renders the current snapshot as contextual data.
 
@@ -286,8 +288,9 @@ summarization on its own.
 
 `generate_contribution=True` requests a standalone summary of findings,
 decisions, and caveats, including for a one-turn run. The contribution lives
-on the returned `AgentRunResult`. An empty contribution returns `None` on a
-completed run. Shared-context or summarization failures surface in
+on the returned `AgentRunResult`. If the model returns no contribution text,
+the note records the final response or that the run completed without one.
+Shared-context or summarization failures surface in
 `result.error` on a failed run. Failed, paused, and cancelled runs have no
 contribution. Cancellation through `cancel_event` is cooperative, and
 cancelling the calling task propagates `asyncio.CancelledError`. Memory

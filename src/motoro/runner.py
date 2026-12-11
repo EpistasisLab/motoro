@@ -721,8 +721,10 @@ async def execute_run(
 
     *reason_act_memory* enables rolling summaries for ``reason_act`` with its
     scratchpad enabled and a tool-capable model. Unsupported configurations
-    raise ``ValueError`` before execution. The presets ``short_summary`` (384)
-    and ``summary`` (1,536) set the output cap and prompt guidance for each memory completion.
+    raise ``ValueError`` before execution. The presets ``short_summary`` and
+    ``summary`` request up to one and four concise paragraphs, respectively,
+    with shorter notes when the evidence supports them. Memory completions
+    use the configured model and its output limit.
     The optional async ``shared_context`` callback is called with no arguments
     before each main turn, after the preceding tool calls have returned.
     Return ``None`` or empty text for an empty snapshot.
@@ -731,10 +733,12 @@ async def execute_run(
     after completion. It is caller-owned and available on the returned result.
     ``result.memory_contribution_metadata`` reports its output tokens and finish
     reason when available.
-    An empty contribution is ``None``. Memory call usage is included in the
-    persisted run totals. Memory provider or summarization failures surface
-    as a failed run with ``result.error``. Failed, paused, and cancelled runs
-    have no contribution. Cancellation of the calling task propagates.
+    If the model returns no contribution text, the contribution records the
+    run's final response or that it completed without a response. Memory call
+    usage is included in the persisted run totals. Memory provider or
+    summarization failures surface as a failed run with ``result.error``.
+    Failed, paused, and cancelled runs have no contribution. Cancellation of
+    the calling task propagates.
     """
     from motoro.engine.patterns.orchestrator import DEFAULT_EXECUTION_PATTERN, PatternOrchestrator
     from motoro.engine.runtime import AgentConfig, AgentRuntime

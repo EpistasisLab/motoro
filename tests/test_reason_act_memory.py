@@ -112,14 +112,14 @@ class MemoryLLM(StubLLM):
 
 
 @pytest.mark.parametrize(
-    "preset,cap,expected_guidance",
+    "preset,expected_guidance",
     [
-        ("short_summary", 384, "up to three short, complete bullets"),
-        ("summary", 1536, "up to six complete bullets"),
+        ("short_summary", "up to one concise paragraph"),
+        ("summary", "up to four concise paragraphs"),
     ],
 )
 async def test_memory_windows_refresh_and_account_for_calls(
-    run_row: AgentRun, preset: ReasonActMemoryPreset, cap: int, expected_guidance: str
+    run_row: AgentRun, preset: ReasonActMemoryPreset, expected_guidance: str
 ) -> None:
     model = MemoryLLM(tool_turns=3)
     peer = Peer()
@@ -159,11 +159,12 @@ async def test_memory_windows_refresh_and_account_for_calls(
     assert contribution["final_output"] == "Proceed with caveats."
     assert result.memory_contribution == "memory 3"
     assert result.memory_contribution_metadata == MemoryContributionMetadata(output_tokens=8, finish_reason="length")
-    assert [(config.model, config.max_tokens) for config in model.memory_configs] == [("gpt-4o", cap)] * 3
-    assert [config.fallback_models[0].max_tokens for config in model.memory_configs] == [cap] * 3
+    assert [(config.model, config.max_tokens) for config in model.memory_configs] == [("gpt-4o", 2048)] * 3
+    assert [config.fallback_models[0].max_tokens for config in model.memory_configs] == [4096] * 3
     assert len(model.memory_instructions) == 3
     for instructions in model.memory_instructions:
         assert expected_guidance in instructions
+        assert "Avoid padding and repetition." in instructions
         assert "Report tool outcomes only when supported by a tool response." in instructions
     assert (result.total_prompt_tokens, result.total_completion_tokens, result.total_cost) == (100, 44, 0.06)
     assert run_row.token_usage == {"prompt_tokens": 100, "completion_tokens": 44}
@@ -186,19 +187,31 @@ async def test_memory_off_preserves_the_existing_prompt(run_row: AgentRun) -> No
         assert prompt[-1]["tool_call_id"] == f"peer-{turn}"
 
 
-async def test_short_run_can_contribute(run_row: AgentRun) -> None:
+@pytest.mark.parametrize("preset", ["short_summary", "summary"])
+async def test_one_turn_run_can_save_a_single_sentence(
+    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, preset: ReasonActMemoryPreset
+) -> None:
     model = MemoryLLM()
+    complete_text = model.complete_text
+
+    async def summarize_in_one_sentence(*args: Any, **kwargs: Any) -> tuple[str, LLMCallRecord]:
+        _, record = await complete_text(*args, **kwargs)
+        return "Proceed with caveats.", record
+
+    monkeypatch.setattr(model, "complete_text", summarize_in_one_sentence)
     result = await runner.execute_run(
         run_id=run_row.id,
         llm_service=model,
-        reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
+        reason_act_memory=ReasonActMemoryConfig(preset=preset, generate_contribution=True),
     )
     assert result.status == "completed", result.error
-    assert result.memory_contribution == "memory 1"
+    assert result.memory_contribution == "Proceed with caveats."
     (contribution,) = model.memory_prompts
     assert contribution["rolling_summary"] == ""
     assert contribution["final_output"] == "Proceed with caveats."
     assert contribution["termination"] == "final_answer"
+    assert "Always write a standalone memory note" in model.memory_instructions[0]
+    assert "NO_MEMORY" not in model.memory_instructions[0]
 
 
 @pytest.mark.parametrize("stage,tool_turns", [("rolling summary", 2), ("contribution", 0)])
@@ -221,7 +234,7 @@ async def test_summary_failure_is_observable(
 
 
 @pytest.mark.parametrize("text", ["NO_MEMORY", "", " \n "])
-async def test_genuinely_empty_contribution_is_successful(
+async def test_empty_contribution_records_the_final_answer(
     run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, text: str
 ) -> None:
     model = MemoryLLM()
@@ -233,42 +246,28 @@ async def test_genuinely_empty_contribution_is_successful(
     )
     assert result.status == "completed", result.error
     assert json.loads(result.output)["result"] == "Proceed with caveats."
-    assert result.memory_contribution is None
+    assert result.memory_contribution == "Proceed with caveats."
     assert result.memory_contribution_metadata is None
     assert result.total_completion_tokens == 10
 
 
-@pytest.mark.parametrize(
-    "preset,text,tokens,error,tool_turns",
-    [
-        ("short_summary", "", 5, "memory rolling summary failed: Model returned no summary text", 2),
-        ("short_summary", "too much", 385, "memory contribution failed: Model exceeded the 384-token output cap", 0),
-        ("summary", "too much", 1537, "memory contribution failed: Model exceeded the 1536-token output cap", 0),
-    ],
-)
-async def test_unusable_summaries_fail_and_keep_usage(
+async def test_blank_rolling_summary_fails_and_keeps_usage(
     run_row: AgentRun,
     monkeypatch: pytest.MonkeyPatch,
-    preset: ReasonActMemoryPreset,
-    text: str,
-    tokens: int,
-    error: str,
-    tool_turns: int,
 ) -> None:
-    model = MemoryLLM(tool_turns=tool_turns)
-    record = call_record().model_copy(update={"completion_tokens": tokens})
-    monkeypatch.setattr(model, "complete_text", AsyncMock(return_value=(text, record)))
+    model = MemoryLLM(tool_turns=2)
+    monkeypatch.setattr(model, "complete_text", AsyncMock(return_value=("", call_record())))
     result = await runner.execute_run(
         run_id=run_row.id,
         llm_service=model,
         available_agents=PEERS,
         agent_messenger=Peer(),
-        reason_act_memory=ReasonActMemoryConfig(preset=preset, generate_contribution=True),
+        reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
     )
     assert result.status == "failed"
-    assert error in result.error
+    assert "memory rolling summary failed: Model returned no summary text" in result.error
     assert result.memory_contribution is None
-    assert result.total_completion_tokens == 5 * len(model.main_prompts) + tokens
+    assert result.total_completion_tokens == 15
 
 
 async def test_cancellation_during_contribution_counts_usage_but_discards_it(

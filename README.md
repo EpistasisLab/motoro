@@ -254,8 +254,9 @@ to reread the shared agent.
 
 Pass `ReasonActMemoryConfig` to `execute_run(reason_act_memory=...)` to keep
 useful information as older turns leave the ReAct scratchpad window.
-`short_summary` asks for up to three bullets and caps each memory completion at
-384 output tokens. `summary` asks for up to six bullets and caps it at 1,536.
+`short_summary` asks for the key outcome and essential caveats, up to one
+concise paragraph. `summary` makes room for supporting evidence and open work,
+up to four concise paragraphs. Both use the Agent's configured model output limit.
 A product can refresh the Agent's shared context
 before each model turn and read an optional contribution after a successful
 run. See the [ReAct memory integration example](docs/DESIGN.md#per-run-react-memory).
