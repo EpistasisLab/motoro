@@ -17,10 +17,11 @@ from motoro.engine.ports import AgentReply
 from motoro.engine.runtime import AgentRuntime
 from motoro.models.agent import Agent
 from motoro.models.run import AgentRun, RunStatus
-from motoro.runner import ReasonActMemoryConfig, ReasonActMemoryPreset
+from motoro.runner import ReasonActMemoryConfig, ReasonActMemoryPreset, RunMemoryConfig
 from motoro.schemas.agent import ModelConfig
-from motoro.schemas.llm import LLMCallRecord, LLMToolCall, ToolCompletion
+from motoro.schemas.llm import LLMCallRecord, LLMToolCall, PlanOutput, ToolCompletion
 from motoro.schemas.reason_act_memory import MemoryContributionMetadata
+from motoro.services import llm_service
 from tests.stub_llm import StubLLM, call_record
 
 PEERS = [{"agent_id": str(uuid.uuid4()), "name": "Reviewer", "description": "Checks the findings."}]
@@ -109,6 +110,81 @@ class MemoryLLM(StubLLM):
                 update={"prompt_tokens": 20, "completion_tokens": 8, "cost_estimate": 0.02, "finish_reason": "length"}
             ),
         )
+
+
+class BaselineMemoryLLM(MemoryLLM):
+    async def complete(self, *, config: ModelConfig, messages: list[dict[str, Any]], response_model: type):
+        self.main_prompts.append(deepcopy(messages))
+        output, record = await super().complete(config=config, messages=messages, response_model=response_model)
+        if isinstance(output, PlanOutput):
+            output.is_complete = False
+        return output, record
+
+    async def complete_text(
+        self, config: ModelConfig, messages: list[dict[str, Any]], **kwargs: Any
+    ) -> tuple[str, LLMCallRecord]:
+        if "Always write a standalone memory note" in messages[0]["content"]:
+            return await super().complete_text(config, messages, **kwargs)
+        self.main_prompts.append(deepcopy(messages))
+        return "Baseline tool-free response.", call_record()
+
+
+@pytest.mark.parametrize("patterns", [("single_agent_baseline", "reason_act"), ("reason_act", "single_agent_baseline")])
+async def test_shared_memory_passes_between_patterns(run_row: AgentRun, patterns: tuple[str, str]) -> None:
+    published: list[str] = []
+
+    async def visible_notes() -> str | None:
+        return "\n".join(published) or None
+
+    for index, pattern in enumerate(patterns):
+        run_row.id = uuid.uuid4()
+        run_row.status = RunStatus.PENDING
+        run_row.run_metadata = {}
+        run_row.config_snapshot = None
+        run_row.agent.pattern_config = {
+            "execution_pattern": pattern,
+            "pattern_params": {"reason_act": {"include_scratchpad": False}} if pattern == "reason_act" else {},
+        }
+        model = BaselineMemoryLLM() if pattern == "single_agent_baseline" else MemoryLLM()
+        result = await runner.execute_run(
+            run_id=run_row.id,
+            llm_service=model,
+            run_memory=RunMemoryConfig(
+                preset="short_summary",
+                shared_context=visible_notes,
+                generate_contribution=True,
+            ),
+        )
+        assert result.status == "completed", result.error
+        assert result.memory_contribution == "memory 1"
+        assert model.main_prompts
+        for prompt in model.main_prompts:
+            blocks = [part for message in prompt if (part := message.get("content")) and '"shared_memory"' in part]
+            if index:
+                assert json.loads(blocks[0].split("\n", 1)[1]) == {"shared_memory": "memory 1"}
+            else:
+                assert not blocks
+        if pattern == "single_agent_baseline":
+            assert len(model.main_prompts) == 3
+            assert model.memory_prompts[0]["last_action"]["final_response"] == "Baseline tool-free response."
+        published.append(result.memory_contribution)
+
+
+async def test_baseline_can_save_memory_without_tool_calling(
+    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(llm_service, "model_supports_tool_calling", lambda _config: False)
+    run_row.agent.pattern_config = {"execution_pattern": "single_agent_baseline"}
+    model = BaselineMemoryLLM()
+
+    result = await runner.execute_run(
+        run_id=run_row.id, llm_service=model,
+        run_memory=RunMemoryConfig(preset="short_summary", generate_contribution=True),
+    )
+
+    assert result.status == "completed", result.error
+    assert result.memory_contribution == "memory 1"
+    assert len(model.main_prompts) == 3
 
 
 @pytest.mark.parametrize(

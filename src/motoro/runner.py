@@ -51,8 +51,9 @@ from sqlalchemy.orm import selectinload
 from motoro.models.agent import Agent
 from motoro.models.run import AgentRun, RunStatus, RunStep
 from motoro.schemas.agent import AgentUpdate, ModelConfig
-from motoro.schemas.reason_act_memory import ReasonActMemoryConfig, ReasonActMemoryPreset, SharedMemoryProvider
+from motoro.schemas.reason_act_memory import ReasonActMemoryConfig, ReasonActMemoryPreset
 from motoro.schemas.run_config import AgentSnapshotUpdate
+from motoro.schemas.run_memory import RunMemoryConfig, RunMemoryPreset, SharedMemoryProvider
 from motoro.services.run_config import effective_agent_config, snapshot_agent_config
 
 if TYPE_CHECKING:
@@ -680,6 +681,7 @@ async def execute_run(
     principal_id: uuid.UUID | None = None,
     llm_service: Any = None,
     reason_act_memory: ReasonActMemoryConfig | None = None,
+    run_memory: RunMemoryConfig | None = None,
 ) -> AgentRunResult:
     """Execute a run to completion and record the outcome on the run row.
 
@@ -725,8 +727,9 @@ async def execute_run(
     ``summary`` request up to one and four concise paragraphs, respectively,
     with shorter notes when the evidence supports them. Memory completions
     use the configured model and its output limit.
-    The optional async ``shared_context`` callback is called with no arguments
-    before each main turn, after the preceding tool calls have returned.
+    *run_memory* enables shared reads and completion notes independently of
+    the execution pattern. Its optional async ``shared_context`` callback is
+    called with no arguments before the agent's model requests.
     Return ``None`` or empty text for an empty snapshot.
 
     Set ``generate_contribution=True`` to read ``result.memory_contribution``
@@ -807,6 +810,7 @@ async def execute_run(
             available_agents=available_agents,
             run_metadata=run.run_metadata,
             reason_act_memory=reason_act_memory,
+            run_memory=run_memory,
         )
 
         from motoro.services.output_contract import finalize_output
@@ -815,7 +819,11 @@ async def execute_run(
         run.output = await finalize_output(
             llm=llm, agent=effective, model_config=model_config, result=result, principal_id=run.owner_id
         )
-        if reason_act_memory is not None and result.status == RunStatus.COMPLETED and runtime._is_cancelled():
+        if (
+            (run_memory is not None or reason_act_memory is not None)
+            and result.status == RunStatus.COMPLETED
+            and runtime._is_cancelled()
+        ):
             run.status = RunStatus.CANCELLED
             result.status = run.status.value
             result.memory_contribution = None
@@ -874,6 +882,8 @@ async def fail_run(run_id: uuid.UUID, *, error: str) -> AgentRun | None:
 
 __all__ = [
     "ReasonActMemoryConfig",
+    "RunMemoryConfig",
+    "RunMemoryPreset",
     "ReasonActMemoryPreset",
     "SharedMemoryProvider",
     "build_phases",

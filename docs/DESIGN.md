@@ -233,7 +233,7 @@ hand-written migration to chase it through data.
 
 ## Memory
 
-### Per-run ReAct memory
+### Per-run memory
 
 Set `reason_act_memory=ReasonActMemoryConfig(preset=...)` when calling
 `execute_run`. The effective execution pattern must be `reason_act` with
@@ -254,13 +254,14 @@ and its output limit.
 
 Both presets ask for the shortest note that preserves the requested detail.
 
-An optional async `shared_context` callback takes no arguments and returns
-shared text, `None`, or an empty string. Motoro calls it before each
-main ReAct model turn after the preceding tool calls and peer consultations
-have returned. It renders the current snapshot as contextual data.
+Use `RunMemoryConfig` to read and write shared notes for either Reason + Act
+or Single-Agent Baseline. An optional async `shared_context` callback takes
+no arguments and returns shared text, `None`, or an empty string. Motoro
+loads it while preparing model requests, including requests after tools or
+peer consultations have returned. It presents the snapshot as contextual data.
 
 ```python
-from motoro.runner import ReasonActMemoryConfig, execute_run
+from motoro.runner import RunMemoryConfig, execute_run
 
 
 async def shared_context() -> str | None:
@@ -270,7 +271,7 @@ async def shared_context() -> str | None:
 
 result = await execute_run(
     run_id=run_id,
-    reason_act_memory=ReasonActMemoryConfig(
+    run_memory=RunMemoryConfig(
         preset="short_summary",
         shared_context=shared_context,
         generate_contribution=True,
@@ -283,8 +284,10 @@ if result.status == "completed" and result.memory_contribution is not None:
 
 The two storage functions in the example belong to the product. The product
 owns membership, private or shared visibility, ordering, publication, and
-isolation between attempts. Supply only `preset` to enable rolling
-summarization on its own.
+isolation between attempts. To also enable ReAct rolling summaries, pass
+`reason_act_memory=ReasonActMemoryConfig(preset=...)` separately. Existing
+callers can continue to pass shared read and contribution options through
+`reason_act_memory` when they use that option alone.
 
 `generate_contribution=True` requests a standalone summary of findings,
 decisions, and caveats, including for a one-turn run. The contribution lives
