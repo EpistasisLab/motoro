@@ -9,7 +9,15 @@ from typing import Literal
 ReasonActMemoryPreset = Literal["short_summary", "summary"]
 SharedMemoryProvider = Callable[[], Awaitable[str | None]]
 
-_OUTPUT_TOKENS: dict[ReasonActMemoryPreset, int] = {"short_summary": 256, "summary": 1024}
+_OUTPUT_TOKENS: dict[ReasonActMemoryPreset, int] = {"short_summary": 384, "summary": 1536}
+
+
+@dataclass(frozen=True)
+class MemoryContributionMetadata:
+    """Provider-reported details for the completion that produced a saved contribution."""
+
+    output_tokens: int | None
+    finish_reason: str | None
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -27,6 +27,7 @@ from motoro.schemas.llm import ActOutput, PlanOutput
 if TYPE_CHECKING:
     from motoro.engine.ports import AgentMessengerPort, MemoryServicePort
     from motoro.memory.working import WorkingMemoryConfig, WorkingMemoryManager
+    from motoro.schemas.reason_act_memory import MemoryContributionMetadata
     from motoro.services.llm_service import LLMService
 
 log = structlog.get_logger()
@@ -51,6 +52,7 @@ class AgentRunResult:
     context_snapshot: dict[str, Any] | None = None
     run_metadata: dict[str, Any] = field(default_factory=dict)
     memory_contribution: str | None = None
+    memory_contribution_metadata: MemoryContributionMetadata | None = None
 
 
 @dataclass

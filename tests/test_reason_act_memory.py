@@ -20,6 +20,7 @@ from motoro.models.run import AgentRun, RunStatus
 from motoro.runner import ReasonActMemoryConfig, ReasonActMemoryPreset
 from motoro.schemas.agent import ModelConfig
 from motoro.schemas.llm import LLMCallRecord, LLMToolCall, ToolCompletion
+from motoro.schemas.reason_act_memory import MemoryContributionMetadata
 from tests.stub_llm import StubLLM, call_record
 
 PEERS = [{"agent_id": str(uuid.uuid4()), "name": "Reviewer", "description": "Checks the findings."}]
@@ -78,6 +79,7 @@ class MemoryLLM(StubLLM):
         self.main_prompts: list[list[dict[str, Any]]] = []
         self.memory_prompts: list[dict[str, Any]] = []
         self.memory_configs: list[ModelConfig] = []
+        self.memory_instructions: list[str] = []
 
     async def complete_with_tools(
         self, *, config: ModelConfig, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
@@ -100,15 +102,24 @@ class MemoryLLM(StubLLM):
     ) -> tuple[str, LLMCallRecord]:
         self.memory_configs.append(config)
         self.memory_prompts.append(json.loads(messages[-1]["content"]))
+        self.memory_instructions.append(messages[0]["content"])
         return (
             f"memory {len(self.memory_prompts)}",
-            call_record().model_copy(update={"prompt_tokens": 20, "completion_tokens": 8, "cost_estimate": 0.02}),
+            call_record().model_copy(
+                update={"prompt_tokens": 20, "completion_tokens": 8, "cost_estimate": 0.02, "finish_reason": "length"}
+            ),
         )
 
 
-@pytest.mark.parametrize("preset,cap", [("short_summary", 256), ("summary", 1024)])
+@pytest.mark.parametrize(
+    "preset,cap,expected_guidance",
+    [
+        ("short_summary", 384, "up to three short, complete bullets"),
+        ("summary", 1536, "up to six complete bullets"),
+    ],
+)
 async def test_memory_windows_refresh_and_account_for_calls(
-    run_row: AgentRun, preset: ReasonActMemoryPreset, cap: int
+    run_row: AgentRun, preset: ReasonActMemoryPreset, cap: int, expected_guidance: str
 ) -> None:
     model = MemoryLLM(tool_turns=3)
     peer = Peer()
@@ -147,8 +158,13 @@ async def test_memory_windows_refresh_and_account_for_calls(
     assert contribution["remaining_turns"][:2] == rest[2][-2:]
     assert contribution["final_output"] == "Proceed with caveats."
     assert result.memory_contribution == "memory 3"
+    assert result.memory_contribution_metadata == MemoryContributionMetadata(output_tokens=8, finish_reason="length")
     assert [(config.model, config.max_tokens) for config in model.memory_configs] == [("gpt-4o", cap)] * 3
     assert [config.fallback_models[0].max_tokens for config in model.memory_configs] == [cap] * 3
+    assert len(model.memory_instructions) == 3
+    for instructions in model.memory_instructions:
+        assert expected_guidance in instructions
+        assert "Report tool outcomes only when supported by a tool response." in instructions
     assert (result.total_prompt_tokens, result.total_completion_tokens, result.total_cost) == (100, 44, 0.06)
     assert run_row.token_usage == {"prompt_tokens": 100, "completion_tokens": 44}
     assert run_row.cost_estimate == 0.06
@@ -218,18 +234,26 @@ async def test_genuinely_empty_contribution_is_successful(
     assert result.status == "completed", result.error
     assert json.loads(result.output)["result"] == "Proceed with caveats."
     assert result.memory_contribution is None
+    assert result.memory_contribution_metadata is None
     assert result.total_completion_tokens == 10
 
 
 @pytest.mark.parametrize(
-    "text,tokens,error,tool_turns",
+    "preset,text,tokens,error,tool_turns",
     [
-        ("", 5, "memory rolling summary failed: Model returned no summary text", 2),
-        ("too much", 257, "memory contribution failed: Model exceeded the 256-token output cap", 0),
+        ("short_summary", "", 5, "memory rolling summary failed: Model returned no summary text", 2),
+        ("short_summary", "too much", 385, "memory contribution failed: Model exceeded the 384-token output cap", 0),
+        ("summary", "too much", 1537, "memory contribution failed: Model exceeded the 1536-token output cap", 0),
     ],
 )
 async def test_unusable_summaries_fail_and_keep_usage(
-    run_row: AgentRun, monkeypatch: pytest.MonkeyPatch, text: str, tokens: int, error: str, tool_turns: int
+    run_row: AgentRun,
+    monkeypatch: pytest.MonkeyPatch,
+    preset: ReasonActMemoryPreset,
+    text: str,
+    tokens: int,
+    error: str,
+    tool_turns: int,
 ) -> None:
     model = MemoryLLM(tool_turns=tool_turns)
     record = call_record().model_copy(update={"completion_tokens": tokens})
@@ -239,7 +263,7 @@ async def test_unusable_summaries_fail_and_keep_usage(
         llm_service=model,
         available_agents=PEERS,
         agent_messenger=Peer(),
-        reason_act_memory=ReasonActMemoryConfig(preset="short_summary", generate_contribution=True),
+        reason_act_memory=ReasonActMemoryConfig(preset=preset, generate_contribution=True),
     )
     assert result.status == "failed"
     assert error in result.error

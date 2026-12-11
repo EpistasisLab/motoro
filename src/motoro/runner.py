@@ -721,14 +721,16 @@ async def execute_run(
 
     *reason_act_memory* enables rolling summaries for ``reason_act`` with its
     scratchpad enabled and a tool-capable model. Unsupported configurations
-    raise ``ValueError`` before execution. The presets ``short_summary`` (256)
-    and ``summary`` (1,024) cap each memory completion's output tokens.
+    raise ``ValueError`` before execution. The presets ``short_summary`` (384)
+    and ``summary`` (1,536) set the output cap and prompt guidance for each memory completion.
     The optional async ``shared_context`` callback is called with no arguments
     before each main turn, after the preceding tool calls have returned.
     Return ``None`` or empty text for an empty snapshot.
 
     Set ``generate_contribution=True`` to read ``result.memory_contribution``
     after completion. It is caller-owned and available on the returned result.
+    ``result.memory_contribution_metadata`` reports its output tokens and finish
+    reason when available.
     An empty contribution is ``None``. Memory call usage is included in the
     persisted run totals. Memory provider or summarization failures surface
     as a failed run with ``result.error``. Failed, paused, and cancelled runs
@@ -813,6 +815,7 @@ async def execute_run(
             run.status = RunStatus.CANCELLED
             result.status = run.status.value
             result.memory_contribution = None
+            result.memory_contribution_metadata = None
             run.output = ""
         result.output = run.output  # keep the returned result consistent with the persisted row
         run.error = result.error

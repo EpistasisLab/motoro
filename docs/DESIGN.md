@@ -247,10 +247,10 @@ original task and instructions and keeps each recent assistant turn next to
 its tool results. Each memory completion uses the Agent's configured model
 with its own output cap.
 
-| Preset | Output token cap per memory completion |
-|---|---:|
-| `short_summary` | 256 |
-| `summary` | 1,024 |
+| Preset | Prompt guidance | Output token cap per memory completion |
+|---|---|---:|
+| `short_summary` | Up to three complete bullets, aiming for 120 words or fewer | 384 |
+| `summary` | Up to six complete bullets, aiming for 500 words or fewer | 1,536 |
 
 An optional async `shared_context` callback takes no arguments and returns
 already-bounded text, `None`, or an empty string. Motoro calls it before each

@@ -12,6 +12,7 @@ it is sent only when the model's param table supports it.
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import AsyncMock
 
 import litellm
 
@@ -71,6 +72,25 @@ async def test_tool_choice_sent_for_a_provider_that_supports_it(monkeypatch: Any
         [TOOL],
     )
     assert stub.kwargs.get("tool_choice") == "auto"
+
+
+async def test_text_completion_reports_the_provider_finish_reason(monkeypatch: Any) -> None:
+    response = litellm.ModelResponse(
+        choices=[{"index": 0, "message": {"role": "assistant", "content": "Partial note"}, "finish_reason": "length"}],
+        usage={"prompt_tokens": 12, "completion_tokens": 384, "total_tokens": 396},
+    )
+    monkeypatch.setattr(litellm, "acompletion", AsyncMock(return_value=response))
+    monkeypatch.setattr(
+        "motoro.services.llm_service._resolve_connection_for_principal",
+        await _stubbed_connection("openai/gpt-4o"),
+    )
+    text, record = await LLMService().complete_text(
+        ModelConfig(provider="openai", model="gpt-4o", max_tokens=384),
+        [{"role": "user", "content": "Write a note"}],
+    )
+    assert text == "Partial note"
+    assert record.finish_reason == "length"
+    assert record.completion_tokens == 384
 
 
 async def test_tool_choice_omitted_on_the_azure_ai_route(monkeypatch: Any) -> None:

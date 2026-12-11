@@ -27,7 +27,7 @@ from motoro.observability.metrics import record_hook_duration
 from motoro.schemas.llm import ActOutput, PlanOutput, ReasonOutput, SenseOutput
 
 if TYPE_CHECKING:
-    from motoro.schemas.reason_act_memory import ReasonActMemoryConfig
+    from motoro.schemas.reason_act_memory import MemoryContributionMetadata, ReasonActMemoryConfig
 
 log = structlog.get_logger()
 logger = logging.getLogger(__name__)
@@ -348,6 +348,7 @@ class PatternOrchestrator:
 
         final_output = ""
         memory_contribution: str | None = None
+        memory_contribution_metadata: MemoryContributionMetadata | None = None
         error_msg: str | None = None
         context_snapshot: dict[str, Any] | None = None
         status = RunStatus.COMPLETED
@@ -552,7 +553,7 @@ class PatternOrchestrator:
                 if reason_act is not None and reason_act_memory is not None and reason_act_memory.generate_contribution:
                     if error_msg is None and not rt._is_cancelled():
                         try:
-                            memory_contribution = await asyncio.wait_for(
+                            memory_contribution, memory_contribution_metadata = await asyncio.wait_for(
                                 reason_act.build_memory_contribution(context, final_output),
                                 timeout=self._hook_timeout,
                             )
@@ -633,6 +634,7 @@ class PatternOrchestrator:
             error=error_msg,
             context_snapshot=context_snapshot,
             memory_contribution=memory_contribution if status == RunStatus.COMPLETED else None,
+            memory_contribution_metadata=memory_contribution_metadata if status == RunStatus.COMPLETED else None,
             # Omitting this left ``run_metadata`` at its default {} on the path
             # production actually runs, so ``run_service`` never saw
             # ``memory_recalled_count`` and recorded no recall telemetry.
