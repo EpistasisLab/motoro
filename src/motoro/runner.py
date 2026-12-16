@@ -44,7 +44,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Text, cast, false, func, or_, select
+from sqlalchemy import Text, cast, delete, false, func, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import selectinload
 
@@ -267,11 +267,19 @@ async def get_agent_by_name(name: str, *, owner_id: uuid.UUID | None = None) -> 
         return (await db.execute(stmt)).scalar_one_or_none()
 
 
-async def list_agents(*, owner_id: uuid.UUID | None = None, limit: int = 100) -> Sequence[Agent]:
-    """List live agents, newest first. *owner_id* filters on the opaque tag."""
+async def list_agents(
+    *, owner_id: uuid.UUID | None = None, name_prefix: str | None = None, limit: int = 100
+) -> Sequence[Agent]:
+    """List live agents, newest first. *owner_id* filters on the opaque tag.
+
+    *name_prefix* is matched literally and case-insensitively, like the names
+    themselves. It is how a product that derives agent names from its own ids
+    finds every agent it provisioned for one of them."""
     stmt = select(Agent).where(Agent.deleted_at.is_(None))
     if owner_id is not None:
         stmt = stmt.where(Agent.owner_id == owner_id)
+    if name_prefix is not None:
+        stmt = stmt.where(Agent.name.istartswith(name_prefix, autoescape=True))
     stmt = stmt.order_by(Agent.created_at.desc()).limit(limit)
     async with _session("list_agents") as db:
         return (await db.execute(stmt)).scalars().all()
@@ -345,6 +353,28 @@ async def update_agent(
         await db.commit()
         await db.refresh(agent)
         return agent
+
+
+async def delete_agent(agent_id: uuid.UUID) -> bool:
+    """Permanently delete an agent and its entire history. Returns False if it
+    did not exist.
+
+    Every run of the agent goes with it, with that run's steps, token usage and
+    cost, along with the agent's memories. There is no undo; keep a copy of
+    anything that has to outlive the agent first.
+
+    Nothing here stops a run in progress. Cancel or finish the agent's runs
+    before calling this, or a live loop will fail when it next writes a step.
+
+    Repeating a call is harmless, so a product whose own rows live in another
+    database can retry this as part of a wider cleanup.
+    """
+    async with _session("delete_agent") as db:
+        # One statement: runs, steps and memories follow by ON DELETE CASCADE,
+        # without loading what can be a very large history into this process.
+        deleted = (await db.execute(delete(Agent).where(Agent.id == agent_id).returning(Agent.id))).scalar_one_or_none()
+        await db.commit()
+        return deleted is not None
 
 
 # --------------------------------------------------------------------------- #
