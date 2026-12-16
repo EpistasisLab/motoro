@@ -31,6 +31,7 @@ real bugs that shaped each of those decisions.
 **Agent runtime**
 
 - `create_agent` provisions once — agents are durable resources
+- `delete_agent` permanently removes an agent with its runs, steps and memories
 - `create_run` and `execute_run` are separate, so a product can run inline or
   hand execution to a worker
 - `fail_run` closes out a run whose process died; it's a no-op on a run already
